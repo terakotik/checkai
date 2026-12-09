@@ -1,0 +1,6 @@
+{
+  "name": "AI Brand Checker",
+  "description": "Узнай, упоминает ли ChatGPT и другие нейросети твой бренд за 30 секунд",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
