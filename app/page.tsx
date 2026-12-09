@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   CheckCircle2,
@@ -13,6 +13,8 @@ import {
   ChevronDown,
   ChevronUp,
   Sparkles,
+  Loader2,
+  AlertTriangle,
 } from 'lucide-react';
 
 interface CompetitorItem {
@@ -63,18 +65,88 @@ interface BrandAuditResult {
   competitors: CompetitorItem[];
   layers: LayerItem[];
   checks: CheckItem[];
-  aiEngines: {
-    name: string;
-    engineKey: string;
-    mentions: number;
-    status: 'verified' | 'warning' | 'missing';
-    statusLabel: string;
-    sampleQuery: string;
-    citationUrl: string;
-  }[];
   missedTraffic: string;
   annualLossUsd: string;
 }
+
+interface PreliminaryCheckItem {
+  id: string;
+  label: string;
+  status: 'pass' | 'warning' | 'fail';
+  detail: string;
+}
+
+interface CitationsData {
+  domain: string;
+  query: string;
+  shareOfVoiceTotal: number;
+  engines: Array<{
+    name: string;
+    engine: string;
+    answer: string;
+    shareOfVoice: number;
+    citedDomains: string[];
+    status: string;
+  }>;
+  aiOverviews?: {
+    present: boolean;
+    query: string;
+    citedPages: string[];
+    snippet: string;
+  };
+}
+
+interface GeoInsightCard {
+  id: string;
+  tag: string;
+  title: string;
+  text: string;
+}
+
+const GEO_INSIGHTS_POOL: GeoInsightCard[] = [
+  {
+    id: 'alice',
+    tag: 'Российский рынок',
+    title: 'Вас начнёт рекомендовать даже Алиса',
+    text: 'Миллионы людей в России каждый день спрашивают у Алисы, GigaChat и ChatGPT, где заказать услугу или товар. Когда у сайта настроено GEO, голосовой и текстовый помощник называет именно вашу компанию и даёт ссылку на вас.',
+  },
+  {
+    id: 'what-is-geo',
+    tag: 'Что такое GEO',
+    title: 'Новая эра поиска: ответы вместо 10 синих ссылок',
+    text: 'GEO (Generative Engine Optimization) — это подготовка сайта так, чтобы нейросети понимали ваши цены, преимущества и контакты. Вместо того чтобы листать десятки сайтов, клиент сразу получает готовый совет от ИИ.',
+  },
+  {
+    id: 'trust-conversion',
+    tag: 'Перспективы',
+    title: 'Рекомендация нейросети продаёт лучше рекламы',
+    text: 'Пользователи доверяют ответу искусственного интеллекта как совету независимого эксперта. Заявки из ChatGPT, Perplexity и Алисы приходят уже «тёплыми» и обходятся бизнесу бесплатно — без ставок за каждый клик.',
+  },
+  {
+    id: 'our-help',
+    tag: 'Чем помогает наш сервис',
+    title: 'Находим скрытые барьеры для ИИ-ботов',
+    text: 'Мы анализируем сайт глазами нейросетей: проверяем открытость страниц, микроразметку, прайсы и доверие, сравниваем вас с лидерами категории и показываем точный план, что исправить за 30 минут.',
+  },
+  {
+    id: 'first-mover',
+    tag: 'Окно возможностей',
+    title: 'Большинство конкурентов ещё не сделали GEO',
+    text: 'В Рунете менее 10% компаний адаптировали сайты под генеративные движки. Внедрив базовые рекомендации сейчас, вы закрепитесь в ответах Алисы, Gemini и ChatGPT раньше, чем ниша станет перегретой.',
+  },
+  {
+    id: 'voice-search',
+    tag: 'Будущее спроса',
+    title: 'В ответах ИИ остаётся только 2–3 лидера',
+    text: 'В отличие от классического поиска, Алиса и нейросети не показывают 20 вариантов — они выбирают пару самых понятных и структурированных сайтов. Попасть в этот короткий список — главный источник роста на ближайшие годы.',
+  },
+  {
+    id: 'real-value',
+    tag: 'Практическая польза',
+    title: 'Показываем, куда уходит трафик конкурентам',
+    text: 'Наш разбор переводит сухие технические ошибки в понятные бизнес-шаги: какие файлы добавить, как оформить цены и структуру, чтобы ваш домен цитировался чаще и перестал терять клиентов.',
+  },
+];
 
 const INCLUDED_FEATURES = [
   {
@@ -145,12 +217,33 @@ export default function Home() {
   const [expandedChecks, setExpandedChecks] = useState<Record<string, boolean>>({});
   const [showCitationsModal, setShowCitationsModal] = useState(false);
   const [citationsLoading, setCitationsLoading] = useState(false);
-  const [citationsData, setCitationsData] = useState<any>(null);
+  const [citationsData, setCitationsData] = useState<CitationsData | null>(null);
   const [citationsError, setCitationsError] = useState('');
+  const [preliminaryChecks, setPreliminaryChecks] = useState<PreliminaryCheckItem[]>([]);
+  const [loadingStageText, setLoadingStageText] = useState('Устанавливаем соединение с сайтом...');
+  const [isStreamingDetails, setIsStreamingDetails] = useState(false);
+  const [shuffledInsights, setShuffledInsights] = useState<GeoInsightCard[]>(() =>
+    GEO_INSIGHTS_POOL.slice(0, 4)
+  );
+  const [visibleInsightsCount, setVisibleInsightsCount] = useState(1);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  const hasResult = result !== null;
+
+  useEffect(() => {
+    if (status !== 'loading' || hasResult) return;
+    const timer = setInterval(() => {
+      setVisibleInsightsCount((prev) => (prev < 4 ? prev + 1 : prev));
+    }, 2600);
+    return () => clearInterval(timer);
+  }, [status, hasResult]);
 
   const handleFetchCitations = async () => {
     if (!result) return;
     setShowCitationsModal(true);
+    if (citationsData && citationsData.domain === result.domain) {
+      return;
+    }
     setCitationsLoading(true);
     setCitationsError('');
     try {
@@ -161,7 +254,7 @@ export default function Home() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Ошибка запроса');
-      setCitationsData(data);
+      setCitationsData(data as CitationsData);
     } catch (err) {
       setCitationsError(err instanceof Error ? err.message : 'Не удалось получить цитирование');
     } finally {
@@ -174,32 +267,138 @@ export default function Home() {
     const trimmed = brandName.trim();
     if (!trimmed) return;
 
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    // Pick a fresh randomized sequence of GEO insights on every load (always including Alice)
+    const aliceCard = GEO_INSIGHTS_POOL[0];
+    const otherCards = GEO_INSIGHTS_POOL.slice(1)
+      .sort(() => Math.random() - 0.5)
+      .slice(0, 3);
+    const nextInsights = [aliceCard, ...otherCards].sort(() => Math.random() - 0.5);
+    setShuffledInsights(nextInsights);
+    setVisibleInsightsCount(1);
+
     setCheckedBrand(trimmed);
     setStatus('loading');
+    setResult(null);
+    setPreliminaryChecks([]);
+    setLoadingStageText('Подключаемся к домену и проверяем доступность...');
+    setIsStreamingDetails(true);
     setErrorMessage('');
     setCheckFilter('all');
+    setCitationsData(null);
+    setCitationsError('');
+    setShowCitationsModal(false);
 
     try {
       const res = await fetch('/api/check-brand', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ brandName: trimmed }),
+        signal: controller.signal,
       });
 
-      const payload = await res.json();
-      if (!res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || contentType.includes('application/json')) {
+        const payload = await res.json();
         throw new Error(payload?.error || 'Ошибка сервера');
       }
 
-      const data = payload as BrandAuditResult;
-      const initialExpanded: Record<string, boolean> = {};
-      data.checks.slice(0, 2).forEach((c) => {
-        initialExpanded[c.id] = true;
-      });
-      setExpandedChecks(initialExpanded);
-      setResult(data);
-      setStatus('success');
+      if (!res.body) {
+        throw new Error('Не удалось получить поток данных');
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let receivedAudit = false;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+
+          try {
+            const event = JSON.parse(line) as {
+              type: string;
+              domain?: string;
+              items?: PreliminaryCheckItem[];
+              data?: BrandAuditResult;
+              competitors?: CompetitorItem[];
+              rank?: number;
+              competitorsTotal?: number;
+              summary?: string;
+              checks?: CheckItem[];
+              error?: string;
+            };
+
+            if (event.type === 'init' && event.domain) {
+              setCheckedBrand(event.domain);
+              setLoadingStageText('Проверяем главную страницу, robots.txt и карту сайта...');
+            } else if (event.type === 'preliminary' && Array.isArray(event.items)) {
+              setPreliminaryChecks(event.items);
+              setLoadingStageText('Оцениваем готовность сайта для ИИ и сравниваем с нишей...');
+            } else if (event.type === 'audit' && event.data) {
+              receivedAudit = true;
+              const initialExpanded: Record<string, boolean> = {};
+              event.data.checks.slice(0, 2).forEach((c) => {
+                initialExpanded[c.id] = true;
+              });
+              setExpandedChecks(initialExpanded);
+              setResult(event.data);
+              setStatus('success');
+            } else if (event.type === 'competitors' && Array.isArray(event.competitors)) {
+              setResult((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      competitors: event.competitors || prev.competitors,
+                      rank: event.rank ?? prev.rank,
+                      competitorsTotal: event.competitorsTotal ?? prev.competitorsTotal,
+                    }
+                  : prev
+              );
+            } else if (event.type === 'translated') {
+              setResult((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      summary: event.summary || prev.summary,
+                      checks: event.checks || prev.checks,
+                    }
+                  : prev
+              );
+            } else if (event.type === 'error') {
+              throw new Error(event.error || 'Не удалось выполнить проверку');
+            } else if (event.type === 'done') {
+              setIsStreamingDetails(false);
+              if (receivedAudit) {
+                setStatus('success');
+              }
+            }
+          } catch (parseErr) {
+            if (parseErr instanceof Error && parseErr.message && !parseErr.message.includes('JSON')) {
+              throw parseErr;
+            }
+          }
+        }
+      }
+
+      setIsStreamingDetails(false);
     } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      setIsStreamingDetails(false);
       setErrorMessage(
         err instanceof Error
           ? err.message
@@ -210,12 +409,21 @@ export default function Home() {
   };
 
   const handleReset = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
     setStatus('idle');
     setBrandName('');
     setCheckedBrand('');
     setResult(null);
+    setPreliminaryChecks([]);
+    setIsStreamingDetails(false);
     setErrorMessage('');
     setExpandedChecks({});
+    setCitationsData(null);
+    setCitationsError('');
+    setShowCitationsModal(false);
   };
 
   const toggleCheck = (id: string) => {
@@ -313,20 +521,97 @@ export default function Home() {
           {status === 'loading' && (
             <motion.div
               key="loading"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.2 }}
-              className="bg-zinc-950 border border-zinc-800 rounded-2xl p-8 text-center space-y-4"
+              className="space-y-4"
             >
-              <div className="w-12 h-12 mx-auto rounded-full border-2 border-zinc-800 border-t-white animate-spin" />
-              <div className="space-y-1">
-                <h2 className="text-lg font-semibold text-white">
-                  Сканируем {checkedBrand}
-                </h2>
-                <p className="text-xs text-zinc-400">
-                  Проверяем реальные параметры сайта, индексацию и рейтинг...
+              {/* Живая шапка проверки */}
+              <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-5 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs text-zinc-400">Проверяем домен</div>
+                    <h2 className="text-lg font-bold text-white truncate mt-0.5">
+                      {checkedBrand}
+                    </h2>
+                  </div>
+                  <div className="flex items-center gap-2 text-xs text-zinc-300 bg-zinc-900 border border-zinc-800 px-3 py-1.5 rounded-lg shrink-0">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
+                    <span>Анализ...</span>
+                  </div>
+                </div>
+                <p className="text-xs text-zinc-400 pt-2 border-t border-zinc-900">
+                  {loadingStageText}
                 </p>
+              </div>
+
+              {/* Первые реальные находки по домену (подгружаются за ~1 сек) */}
+              {preliminaryChecks.length > 0 && (
+                <motion.div
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="bg-zinc-950 border border-zinc-800 rounded-2xl p-5 space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-white">
+                      Первые данные по {checkedBrand}
+                    </h3>
+                    <span className="text-[11px] font-medium text-emerald-400">
+                      Найдено сейчас
+                    </span>
+                  </div>
+                  <div className="divide-y divide-zinc-900">
+                    {preliminaryChecks.map((item) => (
+                      <div
+                        key={item.id}
+                        className="py-2.5 first:pt-1 last:pb-1 flex items-start gap-2.5"
+                      >
+                        {item.status === 'pass' ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                        ) : item.status === 'warning' ? (
+                          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                        ) : (
+                          <XCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-white">
+                            {item.label}
+                          </div>
+                          <div className="text-xs text-zinc-400 mt-0.5 break-words">
+                            {item.detail}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </motion.div>
+              )}
+
+              {/* Поэтапные мотивирующие карточки про GEO и Алису (разные при каждой загрузке) */}
+              <div className="space-y-3">
+                {shuffledInsights.slice(0, visibleInsightsCount).map((card) => (
+                  <motion.div
+                    key={card.id}
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.25 }}
+                    className="bg-zinc-950 border border-zinc-800 rounded-2xl p-5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-emerald-400">
+                        {card.tag}
+                      </span>
+                      <Sparkles className="w-3.5 h-3.5 text-zinc-500" />
+                    </div>
+                    <h3 className="text-sm font-semibold text-white leading-snug">
+                      {card.title}
+                    </h3>
+                    <p className="text-xs text-zinc-400 leading-relaxed">
+                      {card.text}
+                    </p>
+                  </motion.div>
+                ))}
               </div>
             </motion.div>
           )}
@@ -362,6 +647,12 @@ export default function Home() {
               transition={{ duration: 0.25 }}
               className="space-y-4"
             >
+              {isStreamingDetails && (
+                <div className="bg-zinc-950 border border-zinc-800 rounded-xl px-4 py-2.5 flex items-center gap-2.5 text-xs text-zinc-300">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400 shrink-0" />
+                  <span>Догружаем сравнение с конкурентами и финальный разбор...</span>
+                </div>
+              )}
               {/* 1. Сводка с реальной оценкой API */}
               <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-5 space-y-4">
                 <div className="flex items-start justify-between gap-3">
@@ -478,56 +769,19 @@ export default function Home() {
                 </div>
               </div>
 
-              {/* AI Движки (Searlo API) */}
-              <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-5 space-y-3">
-                <div>
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-semibold text-white">
-                      Цитирование в ИИ-движках (Searlo)
-                    </h3>
-                    <span className="text-[10px] font-mono px-2 py-0.5 bg-zinc-900 border border-zinc-800 text-zinc-400 rounded-md">
-                      Searlo API
-                    </span>
-                  </div>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Прямой опрос ChatGPT, Perplexity, Copilot и Gemini
-                  </p>
-                </div>
-
-                <div className="divide-y divide-zinc-900">
-                  {result.aiEngines.map((engine) => (
-                    <div key={engine.engineKey} className="py-3 first:pt-1 last:pb-1 flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-sm font-medium text-white flex items-center gap-2">
-                          <span>{engine.name}</span>
-                          <span
-                            className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
-                              engine.status === 'verified'
-                                ? 'bg-emerald-950 text-emerald-400 border border-emerald-900/50'
-                                : engine.status === 'warning'
-                                ? 'bg-amber-950 text-amber-400 border border-amber-900/50'
-                                : 'bg-red-950 text-red-400 border border-red-900/50'
-                            }`}
-                          >
-                            {engine.statusLabel}
-                          </span>
-                        </div>
-                        <div className="text-xs text-zinc-500 truncate mt-0.5">
-                          {engine.sampleQuery}
-                        </div>
-                      </div>
-
-                      <div className="text-right shrink-0">
-                        <div className="text-xs font-semibold text-white tabular-nums">
-                          {engine.mentions} цитат
-                        </div>
-                        <div className="text-[10px] text-zinc-500">
-                          в выдаче ИИ
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+              {/* Запрос цитируемости по кнопке */}
+              <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs text-zinc-400 leading-relaxed">
+                  Запрос в популярные AI агенты
+                </p>
+                <button
+                  type="button"
+                  onClick={handleFetchCitations}
+                  className="min-h-[44px] px-4 py-2.5 bg-white hover:bg-zinc-200 active:scale-[0.99] text-black font-semibold rounded-xl transition flex items-center justify-center gap-2 text-xs shrink-0 whitespace-nowrap"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  <span>Просмотр цитируемости</span>
+                </button>
               </div>
 
               {/* 3. Подробный технический аудит с разворачиваемыми проверками */}
@@ -774,43 +1028,32 @@ export default function Home() {
               </div>
 
               {/* Кнопки действий */}
-              <div className="space-y-3 pt-1">
+              <div className="grid grid-cols-2 gap-3 pt-1">
                 <button
-                  type="button"
-                  onClick={handleFetchCitations}
-                  className="w-full min-h-[48px] py-3.5 px-4 bg-zinc-900 hover:bg-zinc-800 active:scale-[0.99] text-white font-semibold rounded-xl transition flex items-center justify-center gap-2 text-sm border border-zinc-800"
+                  onClick={handleShare}
+                  className="min-h-[48px] py-3 px-4 bg-zinc-900 hover:bg-zinc-800 active:scale-[0.99] text-white font-medium rounded-xl transition flex items-center justify-center gap-2 text-sm border border-zinc-800"
                 >
-                  <Sparkles className="w-4 h-4 text-emerald-400" />
-                  <span>Прямые ответы и Share of Voice</span>
+                  {copied ? (
+                    <Check className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <Share2 className="w-4 h-4 text-zinc-400" />
+                  )}
+                  <span>{copied ? 'Скопировано' : 'Поделиться'}</span>
                 </button>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <button
-                    onClick={handleShare}
-                    className="min-h-[48px] py-3 px-4 bg-zinc-900 hover:bg-zinc-800 active:scale-[0.99] text-white font-medium rounded-xl transition flex items-center justify-center gap-2 text-sm border border-zinc-800"
-                  >
-                    {copied ? (
-                      <Check className="w-4 h-4 text-emerald-400" />
-                    ) : (
-                      <Share2 className="w-4 h-4 text-zinc-400" />
-                    )}
-                    <span>{copied ? 'Скопировано' : 'Поделиться'}</span>
-                  </button>
-                  <button
-                    onClick={handleReset}
-                    className="min-h-[48px] py-3 px-4 bg-white hover:bg-zinc-200 active:scale-[0.99] text-black font-semibold rounded-xl transition flex items-center justify-center gap-2 text-sm"
-                  >
-                    <RotateCcw className="w-4 h-4" />
-                    <span>Другой сайт</span>
-                  </button>
-                </div>
+                <button
+                  onClick={handleReset}
+                  className="min-h-[48px] py-3 px-4 bg-white hover:bg-zinc-200 active:scale-[0.99] text-black font-semibold rounded-xl transition flex items-center justify-center gap-2 text-sm"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  <span>Другой сайт</span>
+                </button>
               </div>
             </motion.div>
           )}
         </AnimatePresence>
       </div>
 
-      {/* Searlo Citations & Share of Voice Modal */}
+      {/* Модальное окно цитируемости и Share of Voice */}
       {showCitationsModal && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
           <motion.div
@@ -871,7 +1114,7 @@ export default function Home() {
                   <h4 className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
                     Прямые ответы из 4 AI-движков
                   </h4>
-                  {citationsData.engines.map((eng: any) => (
+                  {citationsData.engines.map((eng) => (
                     <div key={eng.engine || eng.name} className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 space-y-2">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-bold text-white">{eng.name}</span>

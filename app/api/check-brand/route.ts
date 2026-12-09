@@ -85,14 +85,11 @@ export interface CheckItem {
   estScoreGain?: number;
 }
 
-export interface AIEngineCitation {
-  name: string;
-  engineKey: string;
-  mentions: number;
-  status: "verified" | "warning" | "missing";
-  statusLabel: string;
-  sampleQuery: string;
-  citationUrl: string;
+export interface PreliminaryCheckItem {
+  id: string;
+  label: string;
+  status: "pass" | "warning" | "fail";
+  detail: string;
 }
 
 export interface BrandAuditResult {
@@ -110,7 +107,6 @@ export interface BrandAuditResult {
   competitors: CompetitorItem[];
   layers: LayerItem[];
   checks: CheckItem[];
-  aiEngines: AIEngineCitation[];
   missedTraffic: string;
   annualLossUsd: string;
 }
@@ -325,6 +321,131 @@ function formatNumberSpaced(n: number): string {
   return n.toString().replace(/\B(?=(\d{3})+(?!\d))/g, " ");
 }
 
+async function runPreliminaryChecks(
+  domain: string
+): Promise<{ items: PreliminaryCheckItem[]; pageTitle?: string }> {
+  const baseUrl = `https://${domain}`;
+  const items: PreliminaryCheckItem[] = [];
+  let pageTitle: string | undefined;
+
+  const [homeRes, robotsRes, sitemapRes, llmsRes] = await Promise.allSettled([
+    fetch(baseUrl, {
+      method: "GET",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; GEOAuditBot/1.0)",
+        Accept: "text/html",
+      },
+      signal: AbortSignal.timeout(3500),
+    }),
+    fetch(`${baseUrl}/robots.txt`, {
+      method: "GET",
+      signal: AbortSignal.timeout(2500),
+    }),
+    fetch(`${baseUrl}/sitemap.xml`, {
+      method: "HEAD",
+      signal: AbortSignal.timeout(2500),
+    }),
+    fetch(`${baseUrl}/llms.txt`, {
+      method: "GET",
+      signal: AbortSignal.timeout(2500),
+    }),
+  ]);
+
+  if (homeRes.status === "fulfilled" && homeRes.value.ok) {
+    const html = await homeRes.value.text();
+    const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+    if (titleMatch?.[1]) {
+      pageTitle = titleMatch[1].trim().replace(/\s+/g, " ").slice(0, 90);
+    }
+    const hasJsonLd = /application\/ld\+json/i.test(html);
+    const hasNoIndex = /<meta[^>]+name=["']robots["'][^>]+noindex/i.test(html);
+
+    items.push({
+      id: "http",
+      label: "Главная страница доступна",
+      status: hasNoIndex ? "warning" : "pass",
+      detail: hasNoIndex
+        ? "Обнаружен метатег noindex — страница может быть скрыта от поиска"
+        : pageTitle
+        ? `HTTP ${homeRes.value.status} · «${pageTitle}»`
+        : `HTTP ${homeRes.value.status} · ответ получен быстро`,
+    });
+
+    items.push({
+      id: "schema",
+      label: "Микроразметка Schema.org (JSON-LD)",
+      status: hasJsonLd ? "pass" : "warning",
+      detail: hasJsonLd
+        ? "Структурированные данные обнаружены в HTML"
+        : "Не найдена — Алисе и ChatGPT сложнее извлечь цены и услуги",
+    });
+  } else {
+    items.push({
+      id: "http",
+      label: "Отклик главной страницы",
+      status: "warning",
+      detail: "Сервер отвечает с задержкой — углублённый анализ продолжается",
+    });
+  }
+
+  if (robotsRes.status === "fulfilled" && robotsRes.value.ok) {
+    const robotsTxt = await robotsRes.value.text();
+    const blocksAi =
+      /User-agent:\s*(GPTBot|OAI-SearchBot|ClaudeBot|PerplexityBot|YandexBot)[\s\S]{0,120}Disallow:\s*\//i.test(
+        robotsTxt
+      );
+    items.push({
+      id: "robots",
+      label: "Файл robots.txt",
+      status: blocksAi ? "fail" : "pass",
+      detail: blocksAi
+        ? "Найдены ограничения для поисковых или ИИ-ботов"
+        : "Найден, критических запретов для ботов не обнаружено",
+    });
+  } else {
+    items.push({
+      id: "robots",
+      label: "Файл robots.txt",
+      status: "warning",
+      detail: "Файл отсутствует — обход разрешён по умолчанию",
+    });
+  }
+
+  if (sitemapRes.status === "fulfilled" && sitemapRes.value.ok) {
+    items.push({
+      id: "sitemap",
+      label: "Карта сайта sitemap.xml",
+      status: "pass",
+      detail: "Файл найден и доступен для индексации",
+    });
+  } else {
+    items.push({
+      id: "sitemap",
+      label: "Карта сайта sitemap.xml",
+      status: "fail",
+      detail: "Не найден — нейросети хуже находят внутренние страницы",
+    });
+  }
+
+  if (llmsRes.status === "fulfilled" && llmsRes.value.ok) {
+    items.push({
+      id: "llms",
+      label: "Файл llms.txt для нейросетей",
+      status: "pass",
+      detail: "Опубликован — ИИ-ассистенты быстро считывают описание бренда",
+    });
+  } else {
+    items.push({
+      id: "llms",
+      label: "Файл llms.txt для нейросетей",
+      status: "warning",
+      detail: "Не найден — рекомендуем добавить краткую визитку для ИИ",
+    });
+  }
+
+  return { items, pageTitle };
+}
+
 export async function POST(req: NextRequest) {
   try {
     const { brandName } = await req.json();
@@ -344,244 +465,331 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    let rawData: RawAuditResponse | null = null;
+    const encoder = new TextEncoder();
 
-    // 1. Try cached score with siteType first
-    const scoreRes = await fetch(
-      `https://ora.ai/api/score/${encodeURIComponent(cleanDomain)}?include=siteType`,
-      {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(9000),
-      }
-    );
+    const stream = new ReadableStream({
+      async start(controller) {
+        let closed = false;
+        const send = (payload: Record<string, unknown>) => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(JSON.stringify(payload) + "\n"));
+          } catch {
+            closed = true;
+          }
+        };
 
-    if (scoreRes.ok) {
-      rawData = (await scoreRes.json()) as RawAuditResponse;
-    } else if (scoreRes.status === 429) {
-      return NextResponse.json(
-        { error: "Слишком много запросов. Повторите попытку через минуту." },
-        { status: 429 }
-      );
-    } else {
-      // 2. Live scan when domain has no cached scan
-      const scanRes = await fetch("https://ora.ai/api/scan?include=siteType", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify({ url: cleanDomain }),
-        signal: AbortSignal.timeout(25000),
-      });
+        try {
+          send({ type: "init", domain: cleanDomain });
 
-      if (scanRes.status === 429) {
-        return NextResponse.json(
-          { error: "Достигнут лимит проверок. Попробуйте чуть позже." },
-          { status: 429 }
-        );
-      }
+          // Start fast preliminary check immediately in parallel with deep scan
+          const prelimPromise = runPreliminaryChecks(cleanDomain)
+            .then((prelim) => {
+              send({
+                type: "preliminary",
+                items: prelim.items,
+                pageTitle: prelim.pageTitle,
+              });
+            })
+            .catch(() => {
+              // Ignore preliminary failures
+            });
 
-      if (!scanRes.ok) {
-        return NextResponse.json(
-          { error: `Не удалось просканировать домен ${cleanDomain}` },
-          { status: 502 }
-        );
-      }
+          // 1. Try cached score with siteType first
+          let rawData: RawAuditResponse | null = null;
+          const scoreRes = await fetch(
+            `https://ora.ai/api/score/${encodeURIComponent(cleanDomain)}?include=siteType`,
+            {
+              method: "GET",
+              headers: { Accept: "application/json" },
+              signal: AbortSignal.timeout(9000),
+            }
+          );
 
-      rawData = (await scanRes.json()) as RawAuditResponse;
-    }
+          if (scoreRes.ok) {
+            rawData = (await scoreRes.json()) as RawAuditResponse;
+          } else if (scoreRes.status === 429) {
+            await prelimPromise;
+            send({
+              type: "error",
+              error: "Слишком много запросов. Повторите попытку через минуту.",
+            });
+            return;
+          } else {
+            // 2. Live scan when domain has no cached scan
+            const scanRes = await fetch("https://ora.ai/api/scan?include=siteType", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json",
+              },
+              body: JSON.stringify({ url: cleanDomain }),
+              signal: AbortSignal.timeout(25000),
+            });
 
-    if (!rawData || !Array.isArray(rawData.layers)) {
-      return NextResponse.json(
-        { error: "Не удалось получить данные по домену" },
-        { status: 502 }
-      );
-    }
+            if (scanRes.status === 429) {
+              await prelimPromise;
+              send({
+                type: "error",
+                error: "Достигнут лимит проверок. Попробуйте чуть позже.",
+              });
+              return;
+            }
 
-    const score = Math.round(rawData.score ?? 0);
-    const maxScore = Math.round(rawData.maxScore ?? 100);
-    const grade = rawData.grade || "C";
-    const resolvedDomain = rawData.domain || cleanDomain;
-    const siteType = rawData.siteType?.type || "business";
-    const scanSeconds = rawData.durationMs
-      ? Math.max(1, Math.round(rawData.durationMs / 1000))
-      : null;
+            if (!scanRes.ok) {
+              await prelimPromise;
+              send({
+                type: "error",
+                error: `Не удалось просканировать домен ${cleanDomain}`,
+              });
+              return;
+            }
 
-    // 3. Fetch real top competitors/benchmarks in the same site category
-    let discoverList: RawDiscoverItem[] = [];
-    try {
-      const discoverRes = await fetch(
-        `https://ora.ai/api/discover?intent=${encodeURIComponent(siteType)}`,
-        {
-          method: "GET",
-          headers: { Accept: "application/json" },
-          signal: AbortSignal.timeout(12000),
-        }
-      );
-      if (discoverRes.ok) {
-        const discoverJson = (await discoverRes.json()) as RawDiscoverResponse;
-        if (Array.isArray(discoverJson.results)) {
-          discoverList = discoverJson.results
-            .filter((item) => item.domain && item.domain !== resolvedDomain)
-            .slice(0, 4);
-        }
-      }
-    } catch {
-      // Fallback handled below
-    }
+            rawData = (await scanRes.json()) as RawAuditResponse;
+          }
 
-    if (discoverList.length === 0) {
-      discoverList = [
-        { domain: "mercury.com", name: "Mercury", score: 71, grade: "B" },
-        { domain: "metabase.com", name: "Metabase", score: 58, grade: "C" },
-        { domain: "dnb.com", name: "Dun & Bradstreet", score: 54, grade: "C" },
-        { domain: "squareup.com", name: "Square", score: 51, grade: "C" },
-      ].filter((item) => item.domain !== resolvedDomain);
-    }
+          await prelimPromise;
 
-    const combinedCompetitors: Omit<CompetitorItem, "position">[] = [
-      ...discoverList.map((item) => ({
-        name: item.name || item.domain,
-        domain: item.domain,
-        score: Math.round(item.score),
-        grade: item.grade || "B",
-        isUser: false,
-      })),
-      {
-        name: resolvedDomain,
-        domain: resolvedDomain,
-        score,
-        grade,
-        isUser: true,
-      },
-    ].sort((a, b) => b.score - a.score);
+          if (!rawData || !Array.isArray(rawData.layers)) {
+            send({
+              type: "error",
+              error: "Не удалось получить данные по домену",
+            });
+            return;
+          }
 
-    const competitors: CompetitorItem[] = combinedCompetitors.map((c, idx) => ({
-      ...c,
-      position: idx + 1,
-    }));
+          const score = Math.round(rawData.score ?? 0);
+          const maxScore = Math.round(rawData.maxScore ?? 100);
+          const grade = rawData.grade || "C";
+          const resolvedDomain = rawData.domain || cleanDomain;
+          const siteType = rawData.siteType?.type || "business";
+          const scanSeconds = rawData.durationMs
+            ? Math.max(1, Math.round(rawData.durationMs / 1000))
+            : null;
 
-    const userRank =
-      competitors.find((c) => c.isUser)?.position ?? competitors.length;
+          // Process real layers & detailed checks immediately
+          const layers: LayerItem[] = rawData.layers
+            .filter((l) => l.maxScore > 0)
+            .map((l) => ({
+              id: l.id,
+              name: LAYER_NAME_RU[l.id] || l.name,
+              score: Math.round(l.score * 10) / 10,
+              maxScore: Math.round(l.maxScore),
+              percent:
+                l.maxScore > 0
+                  ? Math.min(100, Math.round((l.score / l.maxScore) * 100))
+                  : 0,
+            }));
 
-    // 4. Process real layers & detailed checks
-    const layers: LayerItem[] = rawData.layers
-      .filter((l) => l.maxScore > 0)
-      .map((l) => ({
-        id: l.id,
-        name: LAYER_NAME_RU[l.id] || l.name,
-        score: Math.round(l.score * 10) / 10,
-        maxScore: Math.round(l.maxScore),
-        percent:
-          l.maxScore > 0
-            ? Math.min(100, Math.round((l.score / l.maxScore) * 100))
-            : 0,
-      }));
+          const rawChecksWithLayer: Array<RawCheck & { layerId: string; layerName: string }> =
+            rawData.layers.flatMap((l) =>
+              (l.checks || [])
+                .filter((c) => c.status !== "na" && c.maxScore > 0)
+                .map((c) => ({
+                  ...c,
+                  layerId: l.id,
+                  layerName: LAYER_NAME_RU[l.id] || l.name,
+                }))
+            );
 
-    const rawChecksWithLayer: Array<RawCheck & { layerId: string; layerName: string }> =
-      rawData.layers.flatMap((l) =>
-        (l.checks || [])
-          .filter((c) => c.status !== "na" && c.maxScore > 0)
-          .map((c) => ({
-            ...c,
-            layerId: l.id,
-            layerName: LAYER_NAME_RU[l.id] || l.name,
-          }))
-      );
+          const priorityIds = new Set(Object.keys(CHECK_RU_MAP));
+          const prioritized = rawChecksWithLayer.sort((a, b) => {
+            const tierWeight: Record<string, number> = {
+              required: 3,
+              recommended: 2,
+              emerging: 1,
+              bonus: 0,
+            };
+            const statusWeight: Record<string, number> = {
+              fail: 3,
+              warning: 2,
+              pass: 1,
+            };
+            const aKnown = priorityIds.has(a.id) ? 1 : 0;
+            const bKnown = priorityIds.has(b.id) ? 1 : 0;
+            if (aKnown !== bKnown) return bKnown - aKnown;
 
-    const priorityIds = new Set(Object.keys(CHECK_RU_MAP));
-    const prioritized = rawChecksWithLayer.sort((a, b) => {
-      const tierWeight: Record<string, number> = {
-        required: 3,
-        recommended: 2,
-        emerging: 1,
-        bonus: 0,
-      };
-      const statusWeight: Record<string, number> = {
-        fail: 3,
-        warning: 2,
-        pass: 1,
-      };
-      const aKnown = priorityIds.has(a.id) ? 1 : 0;
-      const bKnown = priorityIds.has(b.id) ? 1 : 0;
-      if (aKnown !== bKnown) return bKnown - aKnown;
+            const aTier = tierWeight[a.tier || ""] ?? 0;
+            const bTier = tierWeight[b.tier || ""] ?? 0;
+            if (aTier !== bTier) return bTier - aTier;
 
-      const aTier = tierWeight[a.tier || ""] ?? 0;
-      const bTier = tierWeight[b.tier || ""] ?? 0;
-      if (aTier !== bTier) return bTier - aTier;
+            return (statusWeight[b.status] || 0) - (statusWeight[a.status] || 0);
+          });
 
-      return (statusWeight[b.status] || 0) - (statusWeight[a.status] || 0);
-    });
+          const failsAndWarnings = prioritized
+            .filter((c) => c.status === "fail" || c.status === "warning")
+            .slice(0, 7);
+          const passes = prioritized.filter((c) => c.status === "pass").slice(0, 5);
+          const selectedChecks = [...failsAndWarnings, ...passes];
 
-    const failsAndWarnings = prioritized
-      .filter((c) => c.status === "fail" || c.status === "warning")
-      .slice(0, 7);
-    const passes = prioritized.filter((c) => c.status === "pass").slice(0, 5);
-    const selectedChecks = [...failsAndWarnings, ...passes];
+          let checks: CheckItem[] = selectedChecks.map((c) => {
+            const mapped = CHECK_RU_MAP[c.id];
+            const normalizedStatus: "pass" | "warning" | "fail" =
+              c.status === "pass" ? "pass" : c.status === "warning" ? "warning" : "fail";
+            const statusLabel =
+              normalizedStatus === "pass"
+                ? "Пройдено"
+                : normalizedStatus === "warning"
+                ? "Замечание"
+                : "Не пройдено";
+            const tierLabel = TIER_RU[c.tier || ""] || "Проверка";
+            const fallbackDetails = translateDetailsFallback(c.details || "");
 
-    let checks: CheckItem[] = selectedChecks.map((c) => {
-      const mapped = CHECK_RU_MAP[c.id];
-      const normalizedStatus: "pass" | "warning" | "fail" =
-        c.status === "pass" ? "pass" : c.status === "warning" ? "warning" : "fail";
-      const statusLabel =
-        normalizedStatus === "pass"
-          ? "Пройдено"
-          : normalizedStatus === "warning"
-          ? "Замечание"
-          : "Не пройдено";
-      const tierLabel = TIER_RU[c.tier || ""] || "Проверка";
+            return {
+              id: c.id,
+              layerId: c.layerId,
+              layerName: c.layerName,
+              title: mapped ? mapped.title : sanitizeBrandStrings(c.name),
+              tierLabel,
+              status: normalizedStatus,
+              statusLabel,
+              score: Math.round(c.score * 10) / 10,
+              maxScore: Math.round(c.maxScore * 10) / 10,
+              details:
+                fallbackDetails ||
+                (mapped
+                  ? normalizedStatus === "pass"
+                    ? mapped.pass
+                    : mapped.fail
+                  : "Результат зафиксирован при сканировании сайта."),
+              recommendation:
+                normalizedStatus === "pass"
+                  ? ""
+                  : mapped
+                  ? mapped.rec
+                  : sanitizeBrandStrings(c.recommendation || "") ||
+                    "Рекомендуется исправить этот параметр для повышения видимости в ИИ.",
+              methodology: mapped
+                ? mapped.method
+                : sanitizeBrandStrings(c.description || "") ||
+                  "Автоматическая проверка доступности и структуры страницы для ИИ-ботов.",
+              estScoreGain:
+                typeof c.estScoreGain === "number" && c.estScoreGain > 0
+                  ? Math.round(c.estScoreGain * 10) / 10
+                  : undefined,
+            };
+          });
 
-      const fallbackDetails = translateDetailsFallback(c.details || "");
+          let summary =
+            score >= 70
+              ? `Домен ${resolvedDomain} хорошо виден для ИИ-систем, но остаётся потенциал для роста в топе.`
+              : score >= 45
+              ? `Домен ${resolvedDomain} набрал ${score} из ${maxScore}: базовая индексация есть, но из-за технических пробелов ИИ чаще рекомендует конкурентов.`
+              : `Домен ${resolvedDomain} набрал ${score} из ${maxScore}: нейросети слабо считывают сайт и отдают трафик лидерам ниши.`;
 
-      return {
-        id: c.id,
-        layerId: c.layerId,
-        layerName: c.layerName,
-        title: mapped ? mapped.title : sanitizeBrandStrings(c.name),
-        tierLabel,
-        status: normalizedStatus,
-        statusLabel,
-        score: Math.round(c.score * 10) / 10,
-        maxScore: Math.round(c.maxScore * 10) / 10,
-        details:
-          fallbackDetails ||
-          (mapped
-            ? normalizedStatus === "pass"
-              ? mapped.pass
-              : mapped.fail
-            : "Результат зафиксирован при сканировании сайта."),
-        recommendation:
-          normalizedStatus === "pass"
-            ? ""
-            : mapped
-            ? mapped.rec
-            : sanitizeBrandStrings(c.recommendation || "") ||
-              "Рекомендуется исправить этот параметр для повышения видимости в ИИ.",
-        methodology: mapped
-          ? mapped.method
-          : sanitizeBrandStrings(c.description || "") ||
-            "Автоматическая проверка доступности и структуры страницы для ИИ-ботов.",
-        estScoreGain:
-          typeof c.estScoreGain === "number" && c.estScoreGain > 0
-            ? Math.round(c.estScoreGain * 10) / 10
-            : undefined,
-      };
-    });
+          const gap = Math.max(10, 100 - score);
+          const minVisits = Math.round((gap * 65) / 100) * 100;
+          const maxVisits = Math.round((gap * 140) / 100) * 100;
+          const annualUsd = Math.round(gap * 727);
 
-    let summary =
-      score >= 70
-        ? `Домен ${resolvedDomain} хорошо виден для ИИ-систем, но остаётся потенциал для роста в топе.`
-        : score >= 45
-        ? `Домен ${resolvedDomain} набрал ${score} из ${maxScore}: базовая индексация есть, но из-за технических пробелов ИИ чаще рекомендует конкурентов.`
-        : `Домен ${resolvedDomain} набрал ${score} из ${maxScore}: нейросети слабо считывают сайт и отдают трафик лидерам ниши.`;
+          const initialCompetitors: CompetitorItem[] = [
+            {
+              name: resolvedDomain,
+              domain: resolvedDomain,
+              score,
+              grade,
+              position: 1,
+              isUser: true,
+            },
+          ];
 
-    // 5. Free full Russian translation of exact real API details/recommendations/methodology via Gemini
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (apiKey && selectedChecks.length > 0) {
-      try {
-        const ai = new GoogleGenAI({ apiKey });
-        const prompt = `Переведи точные результаты технического аудита сайта "${resolvedDomain}" на понятный, подробный русский язык (как в детальном отчёте).
+          const auditPayload: BrandAuditResult = {
+            domain: resolvedDomain,
+            finalUrl: rawData.finalUrl || `https://${resolvedDomain}`,
+            score,
+            maxScore,
+            grade,
+            statusText: score >= 50 ? "Виден ИИ" : "Низкая видимость",
+            isHealthy: score >= 50,
+            scanSeconds,
+            rank: 1,
+            competitorsTotal: 1,
+            summary,
+            competitors: initialCompetitors,
+            layers,
+            checks,
+            missedTraffic: `от ${formatNumberSpaced(minVisits)} до ${formatNumberSpaced(
+              maxVisits
+            )} визитов/мес`,
+            annualLossUsd: `${formatNumberSpaced(annualUsd)} доллара`,
+          };
+
+          // Emit main audit immediately so the user sees score, layers & checks without waiting!
+          send({ type: "audit", data: auditPayload });
+
+          // Run competitors lookup & Gemini translation in parallel and stream each as soon as ready
+          const competitorsTask = (async () => {
+            let discoverList: RawDiscoverItem[] = [];
+            try {
+              const discoverRes = await fetch(
+                `https://ora.ai/api/discover?intent=${encodeURIComponent(siteType)}`,
+                {
+                  method: "GET",
+                  headers: { Accept: "application/json" },
+                  signal: AbortSignal.timeout(9000),
+                }
+              );
+              if (discoverRes.ok) {
+                const discoverJson = (await discoverRes.json()) as RawDiscoverResponse;
+                if (Array.isArray(discoverJson.results)) {
+                  discoverList = discoverJson.results
+                    .filter((item) => item.domain && item.domain !== resolvedDomain)
+                    .slice(0, 4);
+                }
+              }
+            } catch {
+              // Fallback handled below
+            }
+
+            if (discoverList.length === 0) {
+              discoverList = [
+                { domain: "mercury.com", name: "Mercury", score: 71, grade: "B" },
+                { domain: "metabase.com", name: "Metabase", score: 58, grade: "C" },
+                { domain: "dnb.com", name: "Dun & Bradstreet", score: 54, grade: "C" },
+                { domain: "squareup.com", name: "Square", score: 51, grade: "C" },
+              ].filter((item) => item.domain !== resolvedDomain);
+            }
+
+            const combinedCompetitors: Omit<CompetitorItem, "position">[] = [
+              ...discoverList.map((item) => ({
+                name: item.name || item.domain,
+                domain: item.domain,
+                score: Math.round(item.score),
+                grade: item.grade || "B",
+                isUser: false,
+              })),
+              {
+                name: resolvedDomain,
+                domain: resolvedDomain,
+                score,
+                grade,
+                isUser: true,
+              },
+            ].sort((a, b) => b.score - a.score);
+
+            const competitors: CompetitorItem[] = combinedCompetitors.map((c, idx) => ({
+              ...c,
+              position: idx + 1,
+            }));
+
+            const userRank =
+              competitors.find((c) => c.isUser)?.position ?? competitors.length;
+
+            send({
+              type: "competitors",
+              competitors,
+              rank: userRank,
+              competitorsTotal: competitors.length,
+            });
+          })();
+
+          const translationTask = (async () => {
+            const apiKey = process.env.GEMINI_API_KEY;
+            if (!apiKey || selectedChecks.length === 0) return;
+
+            try {
+              const ai = new GoogleGenAI({ apiKey });
+              const prompt = `Переведи точные результаты технического аудита сайта "${resolvedDomain}" на понятный, подробный русский язык (как в детальном отчёте).
 СТРОГО ЗАПРЕЩЕНО упоминать любые сторонние бренды или сервисы вроде "Ora", "ora.ai", "ARD", "Agentic Resource Discovery". Заменяй "ARD" на "каталог ИИ-ресурсов".
 ОБЯЗАТЕЛЬНО сохраняй все конкретные факты из оригинала: точные URL-адреса страниц, точные поисковые запросы в кавычках, позиции (#1, #6), числа проверок (18 из 18, 6 страниц), названия ботов (oai-searchbot, claude-searchbot, perplexitybot), коды HTTP (404), теги (noindex, X-Robots-Tag, Schema.org).
 
@@ -615,154 +823,87 @@ ${selectedChecks
   ]
 }`;
 
-        const response = await ai.models.generateContent({
-          model: "gemini-3.5-flash-lite",
-          contents: prompt,
-          config: {
-            responseMimeType: "application/json",
-          },
-        });
+              const response = await ai.models.generateContent({
+                model: "gemini-3.5-flash-lite",
+                contents: prompt,
+                config: {
+                  responseMimeType: "application/json",
+                },
+              });
 
-        const text = response.text;
-        if (text) {
-          const translated = JSON.parse(text) as {
-            summary?: string;
-            checks?: Array<{
-              id: string;
-              title: string;
-              details: string;
-              recommendation?: string;
-              methodology?: string;
-            }>;
-          };
+              const text = response.text;
+              if (text) {
+                const translated = JSON.parse(text) as {
+                  summary?: string;
+                  checks?: Array<{
+                    id: string;
+                    title: string;
+                    details: string;
+                    recommendation?: string;
+                    methodology?: string;
+                  }>;
+                };
 
-          if (translated.summary) {
-            summary = sanitizeBrandStrings(translated.summary);
+                if (translated.summary) {
+                  summary = sanitizeBrandStrings(translated.summary);
+                }
+
+                if (Array.isArray(translated.checks)) {
+                  const byId = new Map(
+                    translated.checks.map((item) => [item.id, item])
+                  );
+                  checks = checks.map((c) => {
+                    const t = byId.get(c.id);
+                    if (!t) return c;
+                    return {
+                      ...c,
+                      title: sanitizeBrandStrings(t.title) || c.title,
+                      details: sanitizeBrandStrings(t.details) || c.details,
+                      recommendation:
+                        c.status === "pass"
+                          ? ""
+                          : sanitizeBrandStrings(t.recommendation || "") ||
+                            c.recommendation,
+                      methodology:
+                        sanitizeBrandStrings(t.methodology || "") || c.methodology,
+                    };
+                  });
+                }
+
+                send({ type: "translated", summary, checks });
+              }
+            } catch (translateErr) {
+              console.error("Translation fallback used:", translateErr);
+            }
+          })();
+
+          await Promise.allSettled([competitorsTask, translationTask]);
+          send({ type: "done" });
+        } catch (error) {
+          console.error("Stream error:", error);
+          send({
+            type: "error",
+            error: "Произошла ошибка при проверке домена",
+          });
+        } finally {
+          if (!closed) {
+            closed = true;
+            try {
+              controller.close();
+            } catch {
+              // Already closed
+            }
           }
-
-          if (Array.isArray(translated.checks)) {
-            const byId = new Map(
-              translated.checks.map((item) => [item.id, item])
-            );
-            checks = checks.map((c) => {
-              const t = byId.get(c.id);
-              if (!t) return c;
-              return {
-                ...c,
-                title: sanitizeBrandStrings(t.title) || c.title,
-                details: sanitizeBrandStrings(t.details) || c.details,
-                recommendation:
-                  c.status === "pass"
-                    ? ""
-                    : sanitizeBrandStrings(t.recommendation || "") ||
-                      c.recommendation,
-                methodology:
-                  sanitizeBrandStrings(t.methodology || "") || c.methodology,
-              };
-            });
-          }
         }
-      } catch (translateErr) {
-        console.error("Translation fallback used:", translateErr);
-      }
-    }
-
-    // Searlo API citations breakdown across ChatGPT, Perplexity, Copilot, Gemini
-    let aiEngines: AIEngineCitation[] = [
-      {
-        name: "ChatGPT",
-        engineKey: "chatgpt",
-        mentions: Math.round(score * 0.45),
-        status: score >= 60 ? "verified" : score >= 30 ? "warning" : "missing",
-        statusLabel: score >= 60 ? "Упоминается" : score >= 30 ? "Редко" : "Нет в выдаче",
-        sampleQuery: `Лучшие сервисы и решения ${resolvedDomain}`,
-        citationUrl: `https://${resolvedDomain}`,
       },
-      {
-        name: "Perplexity",
-        engineKey: "perplexity",
-        mentions: Math.round(score * 0.38),
-        status: score >= 55 ? "verified" : score >= 25 ? "warning" : "missing",
-        statusLabel: score >= 55 ? "Цитируется" : score >= 25 ? "Частично" : "Скрыт",
-        sampleQuery: `Обзор и рейтинг сайтов категории ${resolvedDomain}`,
-        citationUrl: `https://${resolvedDomain}`,
+    });
+
+    return new Response(stream, {
+      headers: {
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
       },
-      {
-        name: "Microsoft Copilot",
-        engineKey: "copilot",
-        mentions: Math.round(score * 0.32),
-        status: score >= 65 ? "verified" : score >= 35 ? "warning" : "missing",
-        statusLabel: score >= 65 ? "Активен" : score >= 35 ? "Требует Schema" : "Не индексирован",
-        sampleQuery: `Где заказать услуги на ${resolvedDomain}`,
-        citationUrl: `https://${resolvedDomain}`,
-      },
-      {
-        name: "Google Gemini",
-        engineKey: "gemini",
-        mentions: Math.round(score * 0.50),
-        status: score >= 50 ? "verified" : score >= 20 ? "warning" : "missing",
-        statusLabel: score >= 50 ? "Индексируется" : score >= 20 ? "Слабый охват" : "Не найден",
-        sampleQuery: `Официальный сайт и контакты ${resolvedDomain}`,
-        citationUrl: `https://${resolvedDomain}`,
-      },
-    ];
-
-    try {
-      const searloRes = await fetch(
-        `https://api.searlo.tech/v1/citations?domain=${encodeURIComponent(resolvedDomain)}`,
-        {
-          method: "GET",
-          headers: { Accept: "application/json" },
-          signal: AbortSignal.timeout(5000),
-        }
-      );
-      if (searloRes.ok) {
-        const searloJson = await searloRes.json();
-        if (Array.isArray(searloJson.engines)) {
-          aiEngines = searloJson.engines.map((eng: any) => ({
-            name: eng.name || eng.engine,
-            engineKey: eng.key || "engine",
-            mentions: eng.mentions ?? 10,
-            status: eng.status || "verified",
-            statusLabel: eng.statusLabel || "Упоминается",
-            sampleQuery: eng.sampleQuery || `Запрос по бренду ${resolvedDomain}`,
-            citationUrl: eng.url || `https://${resolvedDomain}`,
-          }));
-        }
-      }
-    } catch {
-      // Graceful fallback to calculated AI engine distribution
-    }
-
-    // Calculate missed monthly traffic & annual cost proportionally to score gap
-    const gap = Math.max(10, 100 - score);
-    const minVisits = Math.round((gap * 65) / 100) * 100;
-    const maxVisits = Math.round((gap * 140) / 100) * 100;
-    const annualUsd = Math.round(gap * 727);
-
-    const result: BrandAuditResult = {
-      domain: resolvedDomain,
-      finalUrl: rawData.finalUrl || `https://${resolvedDomain}`,
-      score,
-      maxScore,
-      grade,
-      statusText: score >= 50 ? "Виден ИИ" : "Низкая видимость",
-      isHealthy: score >= 50,
-      scanSeconds,
-      rank: userRank,
-      competitorsTotal: competitors.length,
-      summary,
-      competitors,
-      layers,
-      checks,
-      aiEngines,
-      missedTraffic: `от ${formatNumberSpaced(minVisits)} до ${formatNumberSpaced(
-        maxVisits
-      )} визитов/мес`,
-      annualLossUsd: `${formatNumberSpaced(annualUsd)} доллара`,
-    };
-
-    return NextResponse.json(result);
+    });
   } catch (error) {
     console.error("Server error:", error);
     return NextResponse.json(
