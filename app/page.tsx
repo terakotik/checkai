@@ -1053,7 +1053,7 @@ export default function Home() {
         </AnimatePresence>
       </div>
 
-      {/* Модальное окно цитируемости и Share of Voice */}
+      {/* Модальное окно цитируемости и доли упоминаний */}
       {showCitationsModal && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
           <motion.div
@@ -1064,7 +1064,7 @@ export default function Home() {
             <div className="flex items-center justify-between pb-3 border-b border-zinc-900">
               <div>
                 <h3 className="text-base font-bold text-white">
-                  Цитируемость и Share of Voice
+                  Цитируемость и доля упоминаний
                 </h3>
                 <p className="text-xs text-zinc-400">
                   Данные по 4 ИИ-движкам и Google AI Overviews
@@ -1097,7 +1097,7 @@ export default function Home() {
               <div className="space-y-4">
                 <div className="bg-zinc-900/60 border border-zinc-800 rounded-xl p-4 flex items-center justify-between">
                   <div>
-                    <div className="text-xs text-zinc-400">Общий Share of Voice</div>
+                    <div className="text-xs text-zinc-400">Общая доля упоминаний</div>
                     <div className="text-2xl font-bold text-white tabular-nums mt-0.5">
                       {citationsData.shareOfVoiceTotal}%
                     </div>
@@ -1119,7 +1119,7 @@ export default function Home() {
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-bold text-white">{eng.name}</span>
                         <span className="text-xs font-semibold text-emerald-400 tabular-nums">
-                          SoV: {eng.shareOfVoice}%
+                          Доля: {eng.shareOfVoice}%
                         </span>
                       </div>
                       <p className="text-xs text-zinc-300 leading-relaxed">
